@@ -1,0 +1,17 @@
+.DS_Store
+._*
+.blood-store/
+target/
+build/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.pem
+*.key
+bench/run_million_bench.py
+bin/ce-market-fork
+
+# Pending port from Python/shell to Pure Blood/Rust (enforced by src-commit script gate)
+bench/run_million_bench.py
+bin/ce-market-fork

@@ -1,0 +1,90 @@
+{
+  "ok": true,
+  "benchmark": "ce-million-index-64-shard-sqlite-fts5",
+  "cell": "cell:ce.million_index@1.0.0",
+  "host": "leif-desk",
+  "arch": "x86_64",
+  "timestamp_utc": "2026-12-30T00:36:47Z",
+  "canonical_market_backend": "ce://market",
+  "canonical_public_url": "https://market.ce-net.com/",
+  "ce_market_real_baseline": {
+    "total": 296836,
+    "software": 110237,
+    "hardware": 186273,
+    "tools": 296,
+    "services": 30,
+    "chunk_size": 50
+  },
+  "dataset": {
+    "total_services": 1000000,
+    "shards": 64,
+    "buckets": 4096,
+    "vertical_counts": {
+      "software": 210985,
+      "compute": 100452,
+      "factories": 100452,
+      "logistics": 100452,
+      "goods": 286725,
+      "services": 100482,
+      "sub-marketplaces": 100452
+    },
+    "visibility_counts": {
+      "PublicEscrowForFoes": 800000,
+      "OrgInternal": 120000,
+      "FriendsDirect": 80000
+    },
+    "shard_distribution": {
+      "min_per_shard": 15235,
+      "max_per_shard": 15919,
+      "mean_per_shard": 15625,
+      "stdev_per_shard": 141.85
+    },
+    "sqlite_64_shard_total_mb": 341.78,
+    "build_elapsed_s": 55.819,
+    "build_rows_per_sec": 17915
+  },
+  "shard_routing": {
+    "samples": 200000,
+    "elapsed_s": 0.463,
+    "ops_per_sec": 431971,
+    "checksum_guard": 416223628
+  },
+  "latency_ms": {
+    "single_shard_fts5_facet_cursor_20": {
+      "trials": 200,
+      "p50": 5.386,
+      "p95": 29.328,
+      "p99": 51.417,
+      "min": 0.724,
+      "max": 68.414
+    },
+    "direct_cursor_browse_20": {
+      "trials": 200,
+      "p50": 0.255,
+      "p95": 1.356,
+      "p99": 2.248
+    },
+    "ce_market_chunk_50_browse": {
+      "trials": 200,
+      "p50": 0.42,
+      "p95": 2.121,
+      "p99": 4.423
+    },
+    "fanout_8_shard_fts5_top20": {
+      "trials": 100,
+      "p50": 11.436,
+      "p95": 27.456,
+      "p99": 47.342
+    }
+  },
+  "payload_efficiency": {
+    "lazy_page_20_bytes": 7782,
+    "lazy_page_20_kb": 7.6,
+    "lazy_page_20_under_12kb": true,
+    "ce_market_chunk_50_bytes": 19620,
+    "ce_market_chunk_50_kb": 19.16,
+    "monolith_1m_json_bytes": 360352188,
+    "monolith_1m_json_mb": 343.66,
+    "reduction_factor_20_vs_monolith": 46305.9
+  }
+}

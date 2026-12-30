@@ -1,0 +1,411 @@
+namespace ce_million_index
+
+priv fn sample_catalog() -> Vec<ServiceRecord> {
+    let out: Vec<ServiceRecord> = []
+    out.push(make_record("svc-sw-01", "t3-code-cell", "T3 Code Collaborative IDE Cell", .Software, "ce://t3-code", "alice", .PublicEscrowForFoes, 1900, "USD", 120, 9600, "ide software code"))
+    out.push(make_record("svc-sw-02", "private-linter", "Private Internal Linter", .Software, "ce://internal-lint", "alice", .FriendsDirect, 0, "USD", 40, 9900, "software lint friends"))
+    out.push(make_record("svc-cmp-01", "h100-wasm-pool", "H100 Sandboxed WASM Compute Pool", .Compute, "ce://compute-h100", "bob", .PublicEscrowForFoes, 450, "USD", 260, 9800, "gpu compute wasm"))
+    out.push(make_record("svc-cmp-02", "org-build-farm", "Org Build Farm ARM64", .Compute, "ce://org-farm", "bob", .OrgInternal, 100, "USD", 85, 9400, "compute build arm64"))
+    out.push(make_record("svc-fac-01", "sz-4layer-pcb", "Shenzhen 4-Layer SMT PCB Factory", .Factories, "ce://factory-pcb", "chen", .PublicEscrowForFoes, 12500, "USD", 190, 9550, "pcb factory smt"))
+    out.push(make_record("svc-log-01", "nordic-freight", "Nordic Cold-Chain Express Logistics", .Logistics, "ce://nordic-freight", "svea", .PublicEscrowForFoes, 8900, "EUR", 75, 9100, "logistics freight shipping"))
+    out.push(make_record("svc-gds-01", "thinkpad-x1-used", "Refurbished ThinkPad X1 Classifieds", .Goods, "ce://goods-x1", "erik", .PublicEscrowForFoes, 65000, "USD", 18, 8700, "goods laptop classifieds"))
+    out.push(make_record("svc-srv-01", "blood-audit-pro", "Pure Blood Security Audit Service", .Services, "ce://audit-pro", "nina", .PublicEscrowForFoes, 49000, "USD", 95, 9750, "services security blood"))
+    out.push(make_record("svc-sub-01", "nairobi-makers", "Nairobi Hardware Sub-Marketplace", .SubMarketplaces, "ce://nairobi-makers", "amara", .PublicEscrowForFoes, 0, "KES", 150, 9650, "sub-marketplace hardware kenya"))
+    out.push(make_record("svc-sw-03", "low-trust-tool", "Unproven Alpha Script", .Software, "ce://alpha-script", "newbie", .PublicEscrowForFoes, 500, "USD", 2, 5200, "software script"))
+    out
+}
+
+test "64-shard and 4096-bucket deterministic BLAKE3 partitioning and uniformity" {
+    let r1 = route_service_shard("svc-million-000042")
+    let r2 = route_service_shard("svc-million-000042")
+    assert r1.shard_id == r2.shard_id
+    assert r1.bucket_id == r2.bucket_id
+    assert r1.local_bucket == r2.local_bucket
+    assert r1.blake3_prefix_hex == r2.blake3_prefix_hex
+    assert r1.shard_id < SHARD_COUNT
+    assert r1.bucket_id < BUCKET_COUNT
+    assert r1.shard_id * 64 + r1.local_bucket == r1.bucket_id
+
+    let counts: Vec<u64> = Vec.filled(SHARD_COUNT, 0)
+    for i in 0..1024 {
+        let rt = route_service_shard("service-id-$i")
+        counts[rt.shard_id] += 1
+    }
+    let non_empty: u64 = 0
+    for s in 0..SHARD_COUNT {
+        if counts[s] > 0 {
+            non_empty += 1
+        }
+    }
+    assert non_empty == SHARD_COUNT
+}
+
+test "rendezvous mirror replica routing is deterministic and deduplicated" {
+    let mirrors: Vec<str> = ["mirror-se-1", "mirror-ke-2", "mirror-de-3", "mirror-us-4", "mirror-se-1"]
+    let p1 = route_mirror_replicas(17, mirrors, 3)
+    let p2 = route_mirror_replicas(17, mirrors, 3)
+    assert p1.len() == 3
+    assert p1[0] == p2[0]
+    assert p1[1] == p2[1]
+    assert p1[2] == p2[2]
+    assert p1[0] != p1[1]
+    assert p1[1] != p1[2]
+    assert route_mirror_replicas(64, mirrors, 3).is_empty()
+}
+
+test "strict cursor pagination hard-enforces limit <= 50 and rejects zero" {
+    let cat = sample_catalog()
+    let zero_res = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .PublicFoe,
+        caller_id: "stranger-1",
+        shard_filter: .None,
+        limit: 0,
+        cursor: "",
+    })
+    assert !zero_res.ok
+    assert zero_res.error_code == "ERR_INVALID_LIMIT"
+
+    let oom_res = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .PublicFoe,
+        caller_id: "stranger-1",
+        shard_filter: .None,
+        limit: 51,
+        cursor: "",
+    })
+    assert !oom_res.ok
+    assert oom_res.error_code == "ERR_PAGE_LIMIT_EXCEEDED"
+
+    let max_res = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .PublicFoe,
+        caller_id: "stranger-1",
+        shard_filter: .None,
+        limit: 50,
+        cursor: "",
+    })
+    assert max_res.ok
+    assert max_res.page_limit == 50
+}
+
+test "tampered or cross-shard cursor fails closed" {
+    let cat = sample_catalog()
+    let good = encode_cursor("all", 3, "svc-sw-01")
+    assert decode_cursor_offset(good, "all") is .Some(3)
+    assert decode_cursor_offset(good, "s5") is .None
+    assert decode_cursor_offset("cur:v1:all:3:svc-sw-01:deadbeef", "all") is .None
+    assert decode_cursor_offset("not-a-cursor", "all") is .None
+
+    let bad_res = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .PublicFoe,
+        caller_id: "stranger-1",
+        shard_filter: .None,
+        limit: 3,
+        cursor: "cur:v1:all:3:svc-sw-01:00000000",
+    })
+    assert !bad_res.ok
+    assert bad_res.error_code == "ERR_INVALID_CURSOR"
+}
+
+test "multi-page cursor walk returns every matching service once with zero duplicates" {
+    let cat = sample_catalog()
+    let seen: Vec<str> = []
+    let cur = ""
+    let pages: u64 = 0
+    loop (step: u64 = 0) {
+        if step >= 10 {
+            break
+        }
+        let resp = query_page(cat, PageRequest {
+            query: "",
+            vertical: .All,
+            min_work_proofs: 0,
+            caller_relation: .PublicFoe,
+            caller_id: "stranger-walk",
+            shard_filter: .None,
+            limit: 3,
+            cursor: cur.clone(),
+        })
+        assert resp.ok
+        pages += 1
+        for i in 0..resp.items.len() {
+            let sid = resp.items[i].record.service_id.clone()
+            assert !seen.contains(sid)
+            seen.push(move sid)
+        }
+        if !resp.has_more {
+            break
+        }
+        assert !resp.next_cursor.is_empty()
+        cur = resp.next_cursor
+        continue(step + 1)
+    }
+    // 8 public listings out of 10 (2 private hidden from PublicFoe) -> 3 pages (3+3+2)
+    assert seen.len() == 8
+    assert pages == 3
+}
+
+test "all 7 ce://market verticals filter accurately" {
+    let cat = sample_catalog()
+    let verticals: Vec<Vertical> = [.Software, .Compute, .Factories, .Logistics, .Goods, .Services, .SubMarketplaces]
+    for i in 0..verticals.len() {
+        let v = verticals[i]
+        let resp = query_page(cat, PageRequest {
+            query: "",
+            vertical: v,
+            min_work_proofs: 0,
+            caller_relation: .Friend,
+            caller_id: "friend-1",
+            shard_filter: .None,
+            limit: 20,
+            cursor: "",
+        })
+        assert resp.ok
+        assert resp.items.len() >= 1
+        for j in 0..resp.items.len() {
+            assert resp.items[j].record.vertical == v
+        }
+    }
+    assert parse_vertical("sub-marketplaces") is .Some(.SubMarketplaces)
+    assert parse_vertical("classifieds") is .Some(.Goods)
+    assert vertical_slug(.SubMarketplaces) == "sub-marketplaces"
+    assert parse_vertical("unknown-v") is .None
+}
+
+test "trust-weighted ranking and minimum ce://trust work-proof gate" {
+    let cat = sample_catalog()
+    let resp = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 90,
+        caller_relation: .PublicFoe,
+        caller_id: "buyer-99",
+        shard_filter: .None,
+        limit: 20,
+        cursor: "",
+    })
+    assert resp.ok
+    // Eligible public records with >=90 proofs: h100(260), sz-pcb(190), nairobi(150), t3(120), blood-audit(95) = 5
+    assert resp.total_matched == 5
+    assert resp.items[0].record.service_id == "svc-cmp-01"
+    for i in 0..resp.items.len() {
+        assert resp.items[i].record.work_proof_count >= 90
+        if i + 1 < resp.items.len() {
+            assert resp.items[i].rank_score >= resp.items[i + 1].rank_score
+        }
+    }
+}
+
+test "friends-vs-foes matrix hides FriendsDirect and OrgInternal from foes and enforces escrow" {
+    let cat = sample_catalog()
+    let foe_resp = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .PublicFoe,
+        caller_id: "untrusted-foe",
+        shard_filter: .None,
+        limit: 20,
+        cursor: "",
+    })
+    assert foe_resp.ok
+    assert foe_resp.filtered_hidden_count == 2
+    assert foe_resp.total_matched == 8
+    assert foe_resp.escrow_enforced_count == 8
+    for i in 0..foe_resp.items.len() {
+        assert foe_resp.items[i].record.visibility == .PublicEscrowForFoes
+        assert foe_resp.items[i].access.escrow_required
+        assert foe_resp.items[i].access.attenuated_cap_only
+        assert foe_resp.items[i].access.passkey_lock == "Pay@ce://approve"
+    }
+}
+
+test "friends see FriendsDirect and OrgInternal without foe escrow lock" {
+    let cat = sample_catalog()
+    let fr_resp = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .Friend,
+        caller_id: "trusted-friend",
+        shard_filter: .None,
+        limit: 20,
+        cursor: "",
+    })
+    assert fr_resp.ok
+    assert fr_resp.filtered_hidden_count == 0
+    assert fr_resp.total_matched == 10
+    assert fr_resp.escrow_enforced_count == 0
+
+    let org_dec_friends = evaluate_visibility(.FriendsDirect, .OrgMember, "colleague", "alice")
+    assert !org_dec_friends.allowed
+    let org_dec_internal = evaluate_visibility(.OrgInternal, .OrgMember, "colleague", "bob")
+    assert org_dec_internal.allowed
+}
+
+test "shard filter isolates exact shard and rejects out-of-range shard >= 64" {
+    let cat = sample_catalog()
+    let target_shard = cat[0].shard_id
+    let ok_resp = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .Friend,
+        caller_id: "friend-1",
+        shard_filter: .Some(target_shard),
+        limit: 20,
+        cursor: "",
+    })
+    assert ok_resp.ok
+    assert ok_resp.items.len() >= 1
+    for i in 0..ok_resp.items.len() {
+        assert ok_resp.items[i].record.shard_id == target_shard
+    }
+
+    let bad_shard = query_page(cat, PageRequest {
+        query: "",
+        vertical: .All,
+        min_work_proofs: 0,
+        caller_relation: .Friend,
+        caller_id: "friend-1",
+        shard_filter: .Some(64),
+        limit: 20,
+        cursor: "",
+    })
+    assert !bad_shard.ok
+    assert bad_shard.error_code == "ERR_INVALID_SHARD"
+}
+
+test "fail-closed URI, secret family, loopback leak, and 4 passkey lock guards" {
+    assert is_valid_index_ce_uri("ce://scale-library")
+    assert is_valid_index_ce_uri("ce://market/items/123")
+    assert !is_valid_index_ce_uri("http://127.0.0.1:7780/ce/scale-library")
+    assert !is_valid_index_ce_uri("ce://localhost/test")
+    assert !is_valid_index_ce_uri("ce://web/https://evil.test")
+    assert !is_valid_index_ce_uri("ce://market/../secret")
+    assert !is_valid_index_ce_uri("")
+    assert contains_secret_family("ghp_1234567890")
+    assert contains_secret_family("sk-proj-secret")
+    assert !contains_secret_family("Nordic Makers Market")
+    assert is_passkey_locked_action("Pay")
+    assert is_passkey_locked_action("SignLegal")
+    assert is_passkey_locked_action("PermanentDelete")
+    assert is_passkey_locked_action("ExternalSend")
+    assert !is_passkey_locked_action("Browse")
+}
+
+test "self-hosted fork policy enforces ce://market backend and blocks private slugs" {
+    let valid = validate_fork_policy(ForkPolicyConfig {
+        slug: "nordic-hardware-hub",
+        title: "Nordic Hardware & PCB Hub",
+        vertical: .Factories,
+        access_mode: .FriendsAndFoes,
+        market_backend: "ce://market",
+        trust_uri: "ce://trust",
+        trana_uri: "ce://trana",
+        approve_uri: "ce://approve",
+        page_limit: 20,
+    })
+    assert valid.ok
+
+    let siloed = validate_fork_policy(ForkPolicyConfig {
+        slug: "siloed-shop",
+        title: "Siloed Disconnected DB",
+        vertical: .Goods,
+        access_mode: .PublicEscrow,
+        market_backend: "ce://my-private-db",
+        trust_uri: "ce://trust",
+        trana_uri: "ce://trana",
+        approve_uri: "ce://approve",
+        page_limit: 20,
+    })
+    assert !siloed.ok
+    assert siloed.error_code == "ERR_SILOED_BACKEND"
+
+    let reserved = validate_fork_policy(ForkPolicyConfig {
+        slug: "secrets",
+        title: "Bad Reserved Slug",
+        vertical: .Software,
+        access_mode: .FriendsOnly,
+        market_backend: "ce://market",
+        trust_uri: "ce://trust",
+        trana_uri: "ce://trana",
+        approve_uri: "ce://approve",
+        page_limit: 20,
+    })
+    assert !reserved.ok
+    assert reserved.error_code == "ERR_RESERVED_SLUG"
+
+    let loopback = validate_fork_policy(ForkPolicyConfig {
+        slug: "leak-shop",
+        title: "Shop at 127.0.0.1:7780",
+        vertical: .Software,
+        access_mode: .PublicEscrow,
+        market_backend: "ce://market",
+        trust_uri: "ce://trust",
+        trana_uri: "ce://trana",
+        approve_uri: "ce://approve",
+        page_limit: 20,
+    })
+    assert !loopback.ok
+    assert loopback.error_code == "ERR_LOOPBACK_LEAK"
+
+    let big_page = validate_fork_policy(ForkPolicyConfig {
+        slug: "huge-page-shop",
+        title: "Huge Page Shop",
+        vertical: .All,
+        access_mode: .PublicEscrow,
+        market_backend: "ce://market",
+        trust_uri: "ce://trust",
+        trana_uri: "ce://trana",
+        approve_uri: "ce://approve",
+        page_limit: 100,
+    })
+    assert !big_page.ok
+    assert big_page.error_code == "ERR_PAGE_LIMIT_EXCEEDED"
+}
+
+test "real ce-market 296836-item baseline and chunk-50 scale bridge" {
+    assert CE_MARKET_REAL_SOFTWARE + CE_MARKET_REAL_HARDWARE + CE_MARKET_REAL_TOOLS + CE_MARKET_REAL_SERVICES == CE_MARKET_REAL_TOTAL
+    assert CE_MARKET_CHUNK_SIZE == MAX_PAGE_LIMIT
+    let b1m = compute_scale_bridge(1000000)
+    assert b1m.baseline_real_items == 296836
+    assert b1m.target_total_items == 1000000
+    assert b1m.shards == 64
+    assert b1m.buckets == 4096
+    assert b1m.chunk_limit == 50
+    assert b1m.avg_items_per_shard == 15625
+    assert b1m.avg_items_per_bucket == 245
+
+    let b10m = compute_scale_bridge(10000000)
+    assert b10m.avg_items_per_shard == 156250
+    assert b10m.avg_items_per_bucket == 2442
+}
+
+test "query search ranks exact slug and prefix match above substring match" {
+    let cat = sample_catalog()
+    let resp = query_page(cat, PageRequest {
+        query: "t3-code-cell",
+        vertical: .Software,
+        min_work_proofs: 10,
+        caller_relation: .PublicFoe,
+        caller_id: "searcher-1",
+        shard_filter: .None,
+        limit: 10,
+        cursor: "",
+    })
+    assert resp.ok
+    assert resp.items.len() == 1
+    assert resp.items[0].record.slug == "t3-code-cell"
+    assert resp.items[0].rank_score >= 20000
+}

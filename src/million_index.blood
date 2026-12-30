@@ -1,0 +1,793 @@
+namespace ce_million_index
+
+pub const CELL_ID: str = "cell:ce.million_index@1.0.0"
+pub const MILLION_INDEX_PROTOCOL_VERSION: str = "MILLION-INDEX-1.0"
+pub const CONTENT_PROTOCOL: str = "TRANA-CAP-CONTENT-1.0"
+pub const LICENSE_DUAL: str = "MIT OR Apache-2.0"
+
+pub const MARKET_BACKEND_URI: str = "ce://market"
+pub const TRUST_URI: str = "ce://trust"
+pub const TRANA_URI: str = "ce://trana"
+pub const APPROVE_URI: str = "ce://approve"
+
+pub const SHARD_COUNT: u64 = 64
+pub const BUCKETS_PER_SHARD: u64 = 64
+pub const BUCKET_COUNT: u64 = 4096
+pub const MAX_PAGE_LIMIT: u64 = 50
+pub const DEFAULT_PAGE_LIMIT: u64 = 20
+
+pub const SHARD_KEY_CTX: str = "ce-net.million_index.shard.v1"
+pub const MIRROR_KEY_CTX: str = "ce-net.million_index.mirror.v1"
+pub const CURSOR_MAC_CTX: str = "ce-net.million_index.cursor.v1"
+
+@derive(Copy, Eq)
+pub enum Vertical {
+    All
+    Software
+    Compute
+    Factories
+    Logistics
+    Goods
+    Services
+    SubMarketplaces
+}
+
+@derive(Copy, Eq)
+pub enum VisibilityScope {
+    FriendsDirect
+    OrgInternal
+    PublicEscrowForFoes
+}
+
+@derive(Copy, Eq)
+pub enum CallerRelation {
+    Owner
+    Friend
+    OrgMember
+    PublicFoe
+    Anonymous
+}
+
+@derive(Copy, Eq)
+pub enum AccessMode {
+    FriendsOnly
+    PublicEscrow
+    FriendsAndFoes
+}
+
+pub struct ShardRoute {
+    pub shard_id: u64
+    pub bucket_id: u64
+    pub local_bucket: u64
+    pub blake3_prefix_hex: str
+    pub mirror_ring_key: str
+}
+
+pub struct AccessDecision {
+    pub allowed: bool
+    pub escrow_required: bool
+    pub attenuated_cap_only: bool
+    pub passkey_lock: str
+    pub reason: str
+}
+
+pub struct ServiceRecord {
+    pub service_id: str
+    pub slug: str
+    pub title: str
+    pub vertical: Vertical
+    pub ce_uri: str
+    pub market_backend: str
+    pub owner_id: str
+    pub visibility: VisibilityScope
+    pub price_cents: u64
+    pub currency: str
+    pub work_proof_count: u64
+    pub trust_score_bps: u64
+    pub shard_id: u64
+    pub bucket_id: u64
+    pub tags: str
+}
+
+pub struct PageRequest {
+    pub query: str
+    pub vertical: Vertical
+    pub min_work_proofs: u64
+    pub caller_relation: CallerRelation
+    pub caller_id: str
+    pub shard_filter: Option<u64>
+    pub limit: u64
+    pub cursor: str
+}
+
+pub struct RankedService {
+    pub record: ServiceRecord
+    pub rank_score: u64
+    pub access: AccessDecision
+}
+
+pub struct PageResponse {
+    pub ok: bool
+    pub error_code: str
+    pub items: Vec<RankedService>
+    pub total_matched: u64
+    pub page_offset: u64
+    pub page_limit: u64
+    pub has_more: bool
+    pub next_cursor: str
+    pub escrow_enforced_count: u64
+    pub filtered_hidden_count: u64
+}
+
+pub struct ForkPolicyConfig {
+    pub slug: str
+    pub title: str
+    pub vertical: Vertical
+    pub access_mode: AccessMode
+    pub market_backend: str
+    pub trust_uri: str
+    pub trana_uri: str
+    pub approve_uri: str
+    pub page_limit: u64
+}
+
+pub struct PolicyCheck {
+    pub ok: bool
+    pub error_code: str
+    pub detail: str
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic BLAKE3 helpers (Zero-float, fail-closed)
+// -----------------------------------------------------------------------------
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn bytes_prefix_hex(digest: [u8; 32], count: u64) -> str {
+    let n = if count > 32 { 32 } else { count }
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    for i in 0..n {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 15))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+pub fn blake3_hex(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.hash.blake3(raw.view_of())
+    bytes_prefix_hex(digest, 32)
+}
+
+pub fn blake3_ctx_hex(ctx: str, input: str, bytes_len: u64) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.hash.blake3_derive_key(ctx, raw.view_of())
+    bytes_prefix_hex(digest, bytes_len)
+}
+
+// -----------------------------------------------------------------------------
+// 64-Shard / 4,096-Bucket Deterministic Hash Partitioning & Rendezvous Mirrors
+// -----------------------------------------------------------------------------
+
+pub fn route_service_shard(service_id: str) -> ShardRoute {
+    let raw = std.bytes.of_str(service_id)
+    let digest = std.hash.blake3_derive_key(SHARD_KEY_CTX, raw.view_of())
+    let b0 = digest[0].to_u64()
+    let b1 = digest[1].to_u64()
+    let raw12 = ((b0 << 8) | b1) & 4095
+    let shard_id = raw12 >> 6
+    let local_bucket = raw12 & 63
+    let prefix = bytes_prefix_hex(digest, 4)
+    let ring_key = "s$shard_id:b$raw12:$prefix"
+    ShardRoute {
+        shard_id: shard_id,
+        bucket_id: raw12,
+        local_bucket: local_bucket,
+        blake3_prefix_hex: prefix,
+        mirror_ring_key: ring_key,
+    }
+}
+
+pub fn route_mirror_replicas(shard_id: u64, mirrors: Vec<str>, rf: u64) -> Vec<str> {
+    if shard_id >= SHARD_COUNT || mirrors.is_empty() || rf == 0 {
+        return []
+    }
+    let scored: Vec<str> = []
+    let keys: Vec<str> = []
+    for i in 0..mirrors.len() {
+        let m = mirrors[i].clone()
+        if !m.is_empty() && !scored.contains(m) {
+            let k = blake3_ctx_hex(MIRROR_KEY_CTX, "shard:$shard_id:mirror:$m", 8)
+            scored.push(move m)
+            keys.push(move k)
+        }
+    }
+    // Deterministic selection sort by BLAKE3 rendezvous score DESC, mirror_id ASC
+    let n = scored.len()
+    let want = if rf > n { n } else { rf }
+    let picked: Vec<str> = []
+    let used: Vec<bool> = Vec.filled(n, false)
+    for _ in 0..want {
+        let best_idx: u64 = n
+        for j in 0..n {
+            if !used[j] {
+                if best_idx == n {
+                    best_idx = j
+                } else {
+                    let cmp_k = cmp_str(keys[j], keys[best_idx])
+                    if cmp_k > 0 || (cmp_k == 0 && cmp_str(scored[j], scored[best_idx]) < 0) {
+                        best_idx = j
+                    }
+                }
+            }
+        }
+        if best_idx < n {
+            used[best_idx] = true
+            picked.push(scored[best_idx].clone())
+        }
+    }
+    picked
+}
+
+// -----------------------------------------------------------------------------
+// Security, URI, Slug & Secret Fail-Closed Guards
+// -----------------------------------------------------------------------------
+
+pub fn is_safe_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n < 3 || n > 48 {
+        return false
+    }
+    let prev_dash = false
+    for i in 0..n {
+        let b = slug.byte(i)
+        let is_lower = b >= 97 && b <= 122
+        let is_digit = b >= 48 && b <= 57
+        let is_dash = b == 45
+        if !is_lower && !is_digit && !is_dash {
+            return false
+        }
+        if is_dash && (i == 0 || i + 1 == n || prev_dash) {
+            return false
+        }
+        prev_dash = is_dash
+    }
+    true
+}
+
+pub fn is_reserved_private_slug(slug: str) -> bool {
+    if slug == "foreman" || slug == "approve" || slug == "vault" || slug == "secrets" || slug == "secret" || slug == "private" || slug == "accounting" || slug == "mail" || slug == "diary" || slug == "admin" || slug == "root" || slug == "memory" || slug == "ceo-radar" {
+        return true
+    }
+    if slug.starts_with("private-") || slug.starts_with("secret-") || slug.starts_with("internal-") || slug.starts_with("vault-") {
+        return true
+    }
+    false
+}
+
+pub fn is_loopback_leak(text: str) -> bool {
+    let lo = to_ascii_lower(text)
+    if lo.contains(":7780") || lo.contains("127.0.0.1") || lo.contains("localhost") || lo.contains("[::1]") || lo.contains("ce://web/") {
+        return true
+    }
+    false
+}
+
+pub fn contains_secret_family(text: str) -> bool {
+    if text.contains("sk-proj-") || text.contains("sk-ant-") || text.contains("ghp_") || text.contains("gho_") || text.contains("AIzaSy") || text.contains("AKIA") || text.contains("xoxb-") || text.contains("-----BEGIN ") || text.contains("Bearer eyJ") || text.contains("ce_tok_") {
+        return true
+    }
+    false
+}
+
+pub fn is_valid_index_ce_uri(uri: str) -> bool {
+    if !uri.starts_with("ce://") {
+        return false
+    }
+    if uri.len() <= 5 {
+        return false
+    }
+    if is_loopback_leak(uri) {
+        return false
+    }
+    if uri.contains("..") || uri.contains("%2e%2e") || uri.contains("%2E%2E") || uri.contains(" ") {
+        return false
+    }
+    true
+}
+
+pub fn is_passkey_locked_action(action: str) -> bool {
+    action == "Pay" || action == "SignLegal" || action == "PermanentDelete" || action == "ExternalSend"
+}
+
+// -----------------------------------------------------------------------------
+// Friends-vs-Foes Visibility & Escrow Policy Matrix
+// -----------------------------------------------------------------------------
+
+pub fn evaluate_visibility(scope: VisibilityScope, relation: CallerRelation, caller_id: str, owner_id: str) -> AccessDecision {
+    let is_owner = relation == .Owner || (!caller_id.is_empty() && caller_id == owner_id)
+    if is_owner {
+        return AccessDecision {
+            allowed: true,
+            escrow_required: false,
+            attenuated_cap_only: false,
+            passkey_lock: "OwnerDirect",
+            reason: "owner_full_access",
+        }
+    }
+    match scope {
+        .FriendsDirect => {
+            if relation == .Friend {
+                AccessDecision {
+                    allowed: true,
+                    escrow_required: false,
+                    attenuated_cap_only: false,
+                    passkey_lock: "Pay@ce://approve",
+                    reason: "friend_direct_allowed",
+                }
+            } else {
+                AccessDecision {
+                    allowed: false,
+                    escrow_required: true,
+                    attenuated_cap_only: true,
+                    passkey_lock: "Denied",
+                    reason: "friends_direct_hidden_from_non_friends",
+                }
+            }
+        }
+        .OrgInternal => {
+            if relation == .Friend || relation == .OrgMember {
+                AccessDecision {
+                    allowed: true,
+                    escrow_required: false,
+                    attenuated_cap_only: true,
+                    passkey_lock: "Pay@ce://approve",
+                    reason: "org_internal_allowed",
+                }
+            } else {
+                AccessDecision {
+                    allowed: false,
+                    escrow_required: true,
+                    attenuated_cap_only: true,
+                    passkey_lock: "Denied",
+                    reason: "org_internal_hidden_from_foes",
+                }
+            }
+        }
+        .PublicEscrowForFoes => {
+            if relation == .Friend || relation == .OrgMember {
+                AccessDecision {
+                    allowed: true,
+                    escrow_required: false,
+                    attenuated_cap_only: false,
+                    passkey_lock: "Pay@ce://approve",
+                    reason: "trusted_peer_public_listing",
+                }
+            } else {
+                AccessDecision {
+                    allowed: true,
+                    escrow_required: true,
+                    attenuated_cap_only: true,
+                    passkey_lock: "Pay@ce://approve",
+                    reason: "foe_escrow_and_attenuated_cap_enforced",
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Vertical Helpers & Trust-Weighted Ranking (100% Integer Math)
+// -----------------------------------------------------------------------------
+
+pub fn vertical_slug(v: Vertical) -> str {
+    match v {
+        .All => "all"
+        .Software => "software"
+        .Compute => "compute"
+        .Factories => "factories"
+        .Logistics => "logistics"
+        .Goods => "goods"
+        .Services => "services"
+        .SubMarketplaces => "sub-marketplaces"
+    }
+}
+
+pub fn parse_vertical(s: str) -> Option<Vertical> {
+    let lo = to_ascii_lower(s)
+    if lo == "all" { return .Some(.All) }
+    if lo == "software" { return .Some(.Software) }
+    if lo == "compute" { return .Some(.Compute) }
+    if lo == "factories" { return .Some(.Factories) }
+    if lo == "logistics" { return .Some(.Logistics) }
+    if lo == "goods" || lo == "classifieds" { return .Some(.Goods) }
+    if lo == "services" { return .Some(.Services) }
+    if lo == "sub-marketplaces" || lo == "submarketplaces" { return .Some(.SubMarketplaces) }
+    .None
+}
+
+pub fn vertical_matches(filter: Vertical, rec_v: Vertical) -> bool {
+    if filter == .All {
+        return true
+    }
+    filter == rec_v
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cmp_str(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    0
+}
+
+pub fn compute_rank_score(rec: ServiceRecord, query_lower: str) -> u64 {
+    let trust_clamped = if rec.trust_score_bps > 10000 { 10000 } else { rec.trust_score_bps }
+    let proof_raw = rec.work_proof_count * 25
+    let proof_bonus = if proof_raw > 5000 { 5000 } else { proof_raw }
+    let match_bonus: u64 = 0
+    if !query_lower.is_empty() {
+        let slug_lo = to_ascii_lower(rec.slug)
+        let title_lo = to_ascii_lower(rec.title)
+        let tags_lo = to_ascii_lower(rec.tags)
+        if slug_lo == query_lower {
+            match_bonus = 10000
+        } else if slug_lo.starts_with(query_lower) || title_lo.starts_with(query_lower) {
+            match_bonus = 4000
+        } else if title_lo.contains(query_lower) || tags_lo.contains(query_lower) || slug_lo.contains(query_lower) {
+            match_bonus = 1500
+        }
+    }
+    let escrow_bonus: u64 = if rec.visibility == .PublicEscrowForFoes { 200 } else { 0 }
+    trust_clamped + proof_bonus + match_bonus + escrow_bonus
+}
+
+priv fn record_matches_query(rec: ServiceRecord, query_lower: str) -> bool {
+    if query_lower.is_empty() {
+        return true
+    }
+    let slug_lo = to_ascii_lower(rec.slug)
+    let title_lo = to_ascii_lower(rec.title)
+    let tags_lo = to_ascii_lower(rec.tags)
+    let id_lo = to_ascii_lower(rec.service_id)
+    slug_lo.contains(query_lower) || title_lo.contains(query_lower) || tags_lo.contains(query_lower) || id_lo.contains(query_lower)
+}
+
+// -----------------------------------------------------------------------------
+// Signed Deterministic Cursor Tokens (cur:v1:<shard>:<offset>:<last_id>:<mac8>)
+// -----------------------------------------------------------------------------
+
+pub fn encode_cursor(shard_scope: str, offset: u64, last_id: str) -> str {
+    let body = "v1:$shard_scope:$offset:$last_id"
+    let mac = blake3_ctx_hex(CURSOR_MAC_CTX, body, 4)
+    "cur:$body:$mac"
+}
+
+pub fn decode_cursor_offset(cursor: str, expected_shard_scope: str) -> Option<u64> {
+    if cursor.is_empty() {
+        return .Some(0)
+    }
+    let parts = cursor.split(":")
+    if parts.len() != 6 {
+        return .None
+    }
+    if parts[0] != "cur" || parts[1] != "v1" {
+        return .None
+    }
+    if parts[2] != expected_shard_scope {
+        return .None
+    }
+    let offset = std.num.parse_u64(parts[3]) catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    let last_id = parts[4].clone()
+    let mac = parts[5].clone()
+    let expected = blake3_ctx_hex(CURSOR_MAC_CTX, "v1:${parts[2]}:$offset:$last_id", 4)
+    if mac != expected {
+        return .None
+    }
+    .Some(offset)
+}
+
+// -----------------------------------------------------------------------------
+// Bounded Cursor-Paged Multi-Vertical Query Engine
+// -----------------------------------------------------------------------------
+
+pub fn make_record(
+    service_id: str,
+    slug: str,
+    title: str,
+    vertical: Vertical,
+    ce_uri: str,
+    owner_id: str,
+    visibility: VisibilityScope,
+    price_cents: u64,
+    currency: str,
+    work_proof_count: u64,
+    trust_score_bps: u64,
+    tags: str,
+) -> ServiceRecord {
+    let route = route_service_shard(service_id)
+    ServiceRecord {
+        service_id: service_id.clone(),
+        slug: slug.clone(),
+        title: title.clone(),
+        vertical: vertical,
+        ce_uri: ce_uri.clone(),
+        market_backend: MARKET_BACKEND_URI,
+        owner_id: owner_id.clone(),
+        visibility: visibility,
+        price_cents: price_cents,
+        currency: currency.clone(),
+        work_proof_count: work_proof_count,
+        trust_score_bps: trust_score_bps,
+        shard_id: route.shard_id,
+        bucket_id: route.bucket_id,
+        tags: tags.clone(),
+    }
+}
+
+priv fn clone_record(r: ServiceRecord) -> ServiceRecord {
+    ServiceRecord {
+        service_id: r.service_id.clone(),
+        slug: r.slug.clone(),
+        title: r.title.clone(),
+        vertical: r.vertical,
+        ce_uri: r.ce_uri.clone(),
+        market_backend: r.market_backend.clone(),
+        owner_id: r.owner_id.clone(),
+        visibility: r.visibility,
+        price_cents: r.price_cents,
+        currency: r.currency.clone(),
+        work_proof_count: r.work_proof_count,
+        trust_score_bps: r.trust_score_bps,
+        shard_id: r.shard_id,
+        bucket_id: r.bucket_id,
+        tags: r.tags.clone(),
+    }
+}
+
+priv fn clone_access(a: AccessDecision) -> AccessDecision {
+    AccessDecision {
+        allowed: a.allowed,
+        escrow_required: a.escrow_required,
+        attenuated_cap_only: a.attenuated_cap_only,
+        passkey_lock: a.passkey_lock.clone(),
+        reason: a.reason.clone(),
+    }
+}
+
+priv fn err_page(code: str, limit: u64) -> PageResponse {
+    PageResponse {
+        ok: false,
+        error_code: code.clone(),
+        items: [],
+        total_matched: 0,
+        page_offset: 0,
+        page_limit: limit,
+        has_more: false,
+        next_cursor: "",
+        escrow_enforced_count: 0,
+        filtered_hidden_count: 0,
+    }
+}
+
+pub fn query_page(records: Vec<ServiceRecord>, req: PageRequest) -> PageResponse {
+    if req.limit == 0 {
+        return err_page("ERR_INVALID_LIMIT", 0)
+    }
+    if req.limit > MAX_PAGE_LIMIT {
+        return err_page("ERR_PAGE_LIMIT_EXCEEDED", req.limit)
+    }
+    let shard_scope = match req.shard_filter {
+        .Some(sid) => {
+            if sid >= SHARD_COUNT {
+                return err_page("ERR_INVALID_SHARD", req.limit)
+            }
+            "s$sid"
+        }
+        .None => "all"
+    }
+    let offset_opt = decode_cursor_offset(req.cursor, shard_scope)
+    let .Some(offset) = offset_opt else {
+        return err_page("ERR_INVALID_CURSOR", req.limit)
+    }
+
+    let query_lower = to_ascii_lower(req.query.trim())
+    let matched: Vec<RankedService> = []
+    let hidden_count: u64 = 0
+
+    for i in 0..records.len() {
+        let rec = clone_record(records[i])
+        if rec.market_backend != MARKET_BACKEND_URI || !is_valid_index_ce_uri(rec.ce_uri) {
+            hidden_count += 1
+        } else {
+            let shard_ok = match req.shard_filter {
+                .Some(sid) => rec.shard_id == sid
+                .None => true
+            }
+            if shard_ok && vertical_matches(req.vertical, rec.vertical) && rec.work_proof_count >= req.min_work_proofs && record_matches_query(rec, query_lower) {
+                let dec = evaluate_visibility(rec.visibility, req.caller_relation, req.caller_id, rec.owner_id)
+                if !dec.allowed {
+                    hidden_count += 1
+                } else {
+                    let score = compute_rank_score(rec, query_lower)
+                    matched.push(RankedService {
+                        record: rec,
+                        rank_score: score,
+                        access: dec,
+                    })
+                }
+            }
+        }
+    }
+
+    // Deterministic ranking: rank_score DESC, service_id ASC
+    let total = matched.len()
+    let used: Vec<bool> = Vec.filled(total, false)
+    let ordered: Vec<RankedService> = []
+    for _ in 0..total {
+        let best: u64 = total
+        for j in 0..total {
+            if !used[j] {
+                if best == total {
+                    best = j
+                } else {
+                    let sj = matched[j].rank_score
+                    let sb = matched[best].rank_score
+                    if sj > sb || (sj == sb && cmp_str(matched[j].record.service_id, matched[best].record.service_id) < 0) {
+                        best = j
+                    }
+                }
+            }
+        }
+        if best < total {
+            used[best] = true
+            ordered.push(RankedService {
+                record: clone_record(matched[best].record),
+                rank_score: matched[best].rank_score,
+                access: clone_access(matched[best].access),
+            })
+        }
+    }
+
+    let page_items: Vec<RankedService> = []
+    let escrow_count: u64 = 0
+    let end = if offset + req.limit > total { total } else { offset + req.limit }
+    if offset < total {
+        for k in offset..end {
+            if ordered[k].access.escrow_required {
+                escrow_count += 1
+            }
+            page_items.push(RankedService {
+                record: clone_record(ordered[k].record),
+                rank_score: ordered[k].rank_score,
+                access: clone_access(ordered[k].access),
+            })
+        }
+    }
+
+    let has_more = end < total
+    let next_cur = if has_more && !page_items.is_empty() {
+        let last_id = page_items[page_items.len() - 1].record.service_id.clone()
+        encode_cursor(shard_scope, end, last_id)
+    } else {
+        ""
+    }
+
+    PageResponse {
+        ok: true,
+        error_code: "",
+        items: page_items,
+        total_matched: total,
+        page_offset: offset,
+        page_limit: req.limit,
+        has_more: has_more,
+        next_cursor: next_cur,
+        escrow_enforced_count: escrow_count,
+        filtered_hidden_count: hidden_count,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Self-Hosted Marketplace Fork Policy Validator (ce-market-of-markets-v1)
+// -----------------------------------------------------------------------------
+
+pub fn validate_fork_policy(cfg: ForkPolicyConfig) -> PolicyCheck {
+    if !is_safe_slug(cfg.slug) {
+        return PolicyCheck { ok: false, error_code: "ERR_BAD_SLUG", detail: "slug must be 3..48 lowercase a-z0-9- chars" }
+    }
+    if is_reserved_private_slug(cfg.slug) {
+        return PolicyCheck { ok: false, error_code: "ERR_RESERVED_SLUG", detail: "slug blocked by CE-SCOPE-20 private blocklist" }
+    }
+    if cfg.title.is_empty() || cfg.title.len() > 80 {
+        return PolicyCheck { ok: false, error_code: "ERR_BAD_TITLE", detail: "title must be 1..80 chars" }
+    }
+    if contains_secret_family(cfg.title) || contains_secret_family(cfg.slug) {
+        return PolicyCheck { ok: false, error_code: "ERR_SECRET_DETECTED", detail: "secret pattern detected fail-closed" }
+    }
+    if is_loopback_leak(cfg.title) || is_loopback_leak(cfg.market_backend) || is_loopback_leak(cfg.trust_uri) || is_loopback_leak(cfg.trana_uri) {
+        return PolicyCheck { ok: false, error_code: "ERR_LOOPBACK_LEAK", detail: "loopback URL leak rejected fail-closed" }
+    }
+    if cfg.market_backend != MARKET_BACKEND_URI {
+        return PolicyCheck { ok: false, error_code: "ERR_SILOED_BACKEND", detail: "all self-hosted markets MUST wire into ce://market" }
+    }
+    if cfg.trust_uri != TRUST_URI || cfg.trana_uri != TRANA_URI || cfg.approve_uri != APPROVE_URI {
+        return PolicyCheck { ok: false, error_code: "ERR_UPSTREAM_WIRING", detail: "must wire into ce://trust, ce://trana, and ce://approve" }
+    }
+    if cfg.page_limit == 0 || cfg.page_limit > MAX_PAGE_LIMIT {
+        return PolicyCheck { ok: false, error_code: "ERR_PAGE_LIMIT_EXCEEDED", detail: "page_limit must be in 1..=50" }
+    }
+    PolicyCheck {
+        ok: true,
+        error_code: "",
+        detail: "verified ce://market-backed self-hosted storefront policy",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Real ce-market (296,836-item) Chunk-50 Compatibility & Scale Bridge
+// -----------------------------------------------------------------------------
+
+pub const CE_MARKET_PUBLIC_URL: str = "https://market.ce-net.com/"
+pub const CE_MARKET_MCP_URL: str = "https://ce-net.com/mcp"
+pub const CE_MARKET_REAL_SOFTWARE: u64 = 110237
+pub const CE_MARKET_REAL_HARDWARE: u64 = 186273
+pub const CE_MARKET_REAL_TOOLS: u64 = 296
+pub const CE_MARKET_REAL_SERVICES: u64 = 30
+pub const CE_MARKET_REAL_TOTAL: u64 = 296836
+pub const CE_MARKET_CHUNK_SIZE: u64 = 50
+
+@derive(Copy)
+pub struct CatalogScaleBridge {
+    pub baseline_real_items: u64
+    pub target_total_items: u64
+    pub shards: u64
+    pub buckets: u64
+    pub chunk_limit: u64
+    pub avg_items_per_shard: u64
+    pub avg_items_per_bucket: u64
+    pub pages_per_shard: u64
+}
+
+pub fn compute_scale_bridge(target_total_items: u64) -> CatalogScaleBridge {
+    let real_sum = CE_MARKET_REAL_SOFTWARE + CE_MARKET_REAL_HARDWARE + CE_MARKET_REAL_TOOLS + CE_MARKET_REAL_SERVICES
+    let effective_total = if target_total_items < real_sum { real_sum } else { target_total_items }
+    let per_shard = (effective_total + SHARD_COUNT - 1) / SHARD_COUNT
+    let per_bucket = (effective_total + BUCKET_COUNT - 1) / BUCKET_COUNT
+    let pages = (per_shard + CE_MARKET_CHUNK_SIZE - 1) / CE_MARKET_CHUNK_SIZE
+    CatalogScaleBridge {
+        baseline_real_items: real_sum,
+        target_total_items: effective_total,
+        shards: SHARD_COUNT,
+        buckets: BUCKET_COUNT,
+        chunk_limit: CE_MARKET_CHUNK_SIZE,
+        avg_items_per_shard: per_shard,
+        avg_items_per_bucket: per_bucket,
+        pages_per_shard: pages,
+    }
+}

@@ -1,0 +1,44 @@
+{
+  "cell": "cell:ce.million_index@1.0.0",
+  "id": "ce.million_index",
+  "name": "ce-million-index",
+  "version": "1.0.0",
+  "protocol": "MILLION-INDEX-1.0",
+  "content_protocol": "TRANA-CAP-CONTENT-1.0",
+  "standard": "CE-PIPELINE-STD-1.0",
+  "role": "canonical-ce-market-sharded-index-plugin",
+  "ce_uri": "ce://market",
+  "market_backend": "ce://market",
+  "public_market_url": "https://market.ce-net.com/",
+  "mcp_url": "https://ce-net.com/mcp",
+  "trust_uri": "ce://trust",
+  "trana_uri": "ce://trana",
+  "vault": "ce://approve",
+  "runtime": "blood-0.0.26",
+  "baseline_real_catalog": {
+    "total": 296836,
+    "software": 110237,
+    "hardware": 186273,
+    "tools": 296,
+    "services": 30,
+    "chunk_size": 50
+  },
+  "sharding": {
+    "shards": 64,
+    "buckets": 4096,
+    "max_page_limit": 50,
+    "default_page_limit": 20
+  },
+  "capabilities": [
+    "market.index:query",
+    "market.index:route",
+    "market.fork:scaffold"
+  ],
+  "passkey_locks": [
+    "Pay",
+    "SignLegal",
+    "PermanentDelete",
+    "ExternalSend"
+  ],
+  "license": "MIT OR Apache-2.0"
+}

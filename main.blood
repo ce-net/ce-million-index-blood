@@ -1,0 +1,52 @@
+namespace ce_million_index
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bridge = compute_scale_bridge(1000000)
+    let route = route_service_shard("svc-ce-market-000001")
+    let mirrors: Vec<str> = ["mirror-se-1", "mirror-ke-2", "mirror-de-3"]
+    let replicas = route_mirror_replicas(route.shard_id, mirrors, 2)
+    let parsed_v = parse_vertical("software") ?? .Software
+    let v_slug = vertical_slug(parsed_v)
+    let pay_locked = is_passkey_locked_action("Pay")
+
+    let sample: Vec<ServiceRecord> = []
+    sample.push(make_record(
+        "svc-ce-market-000001",
+        "ce-market-core",
+        "CE Market 296836-to-1M Sharded Catalog Core",
+        parsed_v,
+        "ce://market",
+        "ce-net",
+        .PublicEscrowForFoes,
+        0,
+        "USD",
+        500,
+        9900,
+        "market catalog software hardware"
+    ))
+    let page = query_page(sample, PageRequest {
+        query: "market",
+        vertical: .All,
+        min_work_proofs: 1,
+        caller_relation: .PublicFoe,
+        caller_id: "cli-probe",
+        shard_filter: .None,
+        limit: DEFAULT_PAGE_LIMIT,
+        cursor: "",
+    })
+    let pol = validate_fork_policy(ForkPolicyConfig {
+        slug: "community-hub",
+        title: "Community Fork Hub",
+        vertical: parsed_v,
+        access_mode: .FriendsAndFoes,
+        market_backend: MARKET_BACKEND_URI,
+        trust_uri: TRUST_URI,
+        trana_uri: TRANA_URI,
+        approve_uri: APPROVE_URI,
+        page_limit: DEFAULT_PAGE_LIMIT,
+    })
+
+    let out = "{\"cell\":\"$CELL_ID\",\"protocol\":\"$MILLION_INDEX_PROTOCOL_VERSION\",\"ce_market_real_baseline\":${bridge.baseline_real_items},\"target_scale\":${bridge.target_total_items},\"shards\":${bridge.shards},\"buckets\":${bridge.buckets},\"max_page_limit\":$MAX_PAGE_LIMIT,\"sample_shard\":${route.shard_id},\"sample_bucket\":${route.bucket_id},\"replicas\":${replicas.len()},\"vertical\":\"$v_slug\",\"pay_passkey_locked\":$pay_locked,\"page_ok\":${page.ok},\"policy_ok\":${pol.ok},\"market_backend\":\"$MARKET_BACKEND_URI\"}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch { std.sys.IoError { .. } => { return 1 } }
+    0
+}
